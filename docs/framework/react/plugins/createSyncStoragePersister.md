@@ -83,6 +83,10 @@ Per default, no retry will occur. You can use one of the predefined strategies t
 
 - `removeOldestQuery`
   - will return a new `PersistedClient` with the oldest query removed.
+- `createSizeAndUsageAwareRetryer`
+  - will return a new `PersistedClient` with one query removed, chosen from the largest first and dropping queries the page still uses only once the unused ones are gone.
+
+`removeOldestQuery` drops a single query per attempt and does not look at its size, so a storage that is full of a few large entries needs many attempts before the save fits. `createSizeAndUsageAwareRetryer` frees space faster:
 
 ```tsx
 const localStoragePersister = createSyncStoragePersister({
@@ -90,6 +94,25 @@ const localStoragePersister = createSyncStoragePersister({
   retry: removeOldestQuery,
 })
 ```
+
+```tsx
+const retry = createSizeAndUsageAwareRetryer({ queryClient })
+
+const localStoragePersister = createSyncStoragePersister({
+  storage: window.localStorage,
+  retry,
+})
+```
+
+`createSizeAndUsageAwareRetryer` needs the same `queryClient` that is being persisted. On each failed save it drops one dehydrated query, in this order:
+
+1. Queries the page no longer uses before queries it still uses. A query is in use when the `queryClient` cache still holds it and it has observers, i.e. a mounted component is watching it.
+2. Within each group, the largest query first, estimated from its serialized length, so fewer retries and serializations are needed.
+3. Ties go to the older `dataUpdatedAt`, then to the `queryHash`, so the choice is deterministic.
+
+Dehydrated mutations are never dropped, because they are usually paused mutations waiting to be restored. When no query is left, the retryer returns `undefined` and the persister stops retrying. The running `queryClient` and its cache are never changed: the retryer only returns a smaller copy of the client that failed to save.
+
+Both persisters share the same retry loop, so the same client and errors produce the same attempts. A save that still fails after the retryer gives up resolves without throwing, and the next cache change triggers a new save.
 
 ## API
 

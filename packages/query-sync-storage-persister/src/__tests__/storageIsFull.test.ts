@@ -2,10 +2,14 @@ import {
   MutationCache,
   QueryCache,
   QueryClient,
+  QueryObserver,
   dehydrate,
   noop,
 } from '@tanstack/query-core'
-import { removeOldestQuery } from '@tanstack/query-persist-client-core'
+import {
+  createSizeAndUsageAwareRetryer,
+  removeOldestQuery,
+} from '@tanstack/query-persist-client-core'
 import { sleep } from '@tanstack/query-test-utils'
 import { describe, expect, it } from 'vitest'
 import { createSyncStoragePersister } from '../index'
@@ -213,5 +217,104 @@ describe('create persister', () => {
     await sleep(10)
     const restoredClient = await persister.restoreClient()
     expect(restoredClient).toBeUndefined()
+  })
+
+  it('should free space from the largest unused queries and keep the query in use', async () => {
+    const N = 2000
+    const queryClient = new QueryClient()
+    // Room for the query in use and a small one, but not for all three at once.
+    const storage = getMockStorage(N * 2)
+    const retry = createSizeAndUsageAwareRetryer({ queryClient })
+    const persister = createSyncStoragePersister({
+      throttleTime: 0,
+      storage,
+      retry,
+    })
+
+    await queryClient
+      .query({
+        queryKey: ['used'],
+        queryFn: () => Promise.resolve('u'.repeat(N)),
+      })
+      .catch(noop)
+    await queryClient
+      .query({
+        queryKey: ['big'],
+        queryFn: () => Promise.resolve('b'.repeat(N)),
+      })
+      .catch(noop)
+    await queryClient
+      .query({ queryKey: ['small'], queryFn: () => Promise.resolve('s') })
+      .catch(noop)
+
+    // The page keeps using `used`; the other two are only in the cache.
+    const observer = new QueryObserver(queryClient, { queryKey: ['used'] })
+    const unsubscribe = observer.subscribe(noop)
+
+    const persistClient = {
+      buster: 'test-limit',
+      timestamp: Date.now(),
+      clientState: dehydrate(queryClient),
+    }
+    persister.persistClient(persistClient)
+    await sleep(10)
+
+    const restoredClient = await persister.restoreClient()
+    const restoredKeys = restoredClient?.clientState.queries.map(
+      (query) => query.queryKey[0],
+    )
+    expect(restoredKeys).toContain('used')
+    expect(restoredKeys).not.toContain('big')
+
+    // The running cache is untouched by the eviction.
+    expect(queryClient.getQueryData(['big'])).toBe('b'.repeat(N))
+
+    unsubscribe()
+    observer.destroy()
+  })
+
+  it('should stop retrying and keep the previous entry when nothing can be saved', async () => {
+    const N = 2000
+    const queryClient = new QueryClient()
+    const storage = getMockStorage(N)
+    const retry = createSizeAndUsageAwareRetryer({ queryClient })
+    const persister = createSyncStoragePersister({
+      throttleTime: 0,
+      storage,
+      retry,
+    })
+
+    await queryClient
+      .query({
+        queryKey: ['used'],
+        queryFn: () => Promise.resolve('u'.repeat(N)),
+      })
+      .catch(noop)
+
+    const previous = {
+      buster: 'test-limit',
+      timestamp: Date.now(),
+      clientState: { queries: [], mutations: [] },
+    }
+    persister.persistClient(previous)
+    await sleep(10)
+    expect(persister.restoreClient()).toStrictEqual(previous)
+
+    // A paused mutation is never dropped, so even after every query is evicted the client is still
+    // too large to fit. The save gives up quietly and leaves the stored entry as it was.
+    const oversized = {
+      buster: 'test-limit',
+      timestamp: Date.now(),
+      clientState: {
+        queries: dehydrate(queryClient).queries,
+        mutations: [{ state: { data: 'm'.repeat(N) } }],
+      },
+    }
+    persister.persistClient(oversized as never)
+    await sleep(10)
+
+    expect(persister.restoreClient()).toStrictEqual(previous)
+    // The running cache is untouched.
+    expect(queryClient.getQueryData(['used'])).toBe('u'.repeat(N))
   })
 })

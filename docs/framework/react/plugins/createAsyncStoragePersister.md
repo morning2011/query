@@ -69,7 +69,18 @@ export default Root
 
 ## Retries
 
-Retries work the same as for a [SyncStoragePersister](./createSyncStoragePersister.md), except that they can also be asynchronous. You can also use all the predefined retry handlers.
+Retries work the same as for a [SyncStoragePersister](./createSyncStoragePersister.md), except that they can also be asynchronous. The same retryer produces the same attempts and the same result in either persister. You can also use all the predefined retry handlers, including `createSizeAndUsageAwareRetryer`:
+
+```tsx
+import { createSizeAndUsageAwareRetryer } from '@tanstack/react-query-persist-client'
+
+const retry = createSizeAndUsageAwareRetryer({ queryClient })
+
+const asyncStoragePersister = createAsyncStoragePersister({
+  storage: AsyncStorage,
+  retry,
+})
+```
 
 ## API
 

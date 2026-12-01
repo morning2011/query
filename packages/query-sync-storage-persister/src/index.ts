@@ -1,4 +1,5 @@
 import { timeoutManager } from '@tanstack/query-core'
+import { persistWithRetry } from '@tanstack/query-persist-client-core'
 import { noop } from './utils'
 import type { ManagedTimerId } from '@tanstack/query-core'
 import type {
@@ -69,21 +70,8 @@ export function createSyncStoragePersister({
     }
     return {
       persistClient: throttle((persistedClient) => {
-        let client: PersistedClient | undefined = persistedClient
-        let error = trySave(client)
-        let errorCount = 0
-        while (error && client) {
-          errorCount++
-          client = retry?.({
-            persistedClient: client,
-            error,
-            errorCount,
-          })
-
-          if (client) {
-            error = trySave(client)
-          }
-        }
+        // The async throttler used by the async persister swallows errors the same way.
+        persistWithRetry({ persistedClient, trySave, retry }).catch(noop)
       }, throttleTime),
       restoreClient: () => {
         const cacheString = storage.getItem(key)

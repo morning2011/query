@@ -1,3 +1,4 @@
+import { persistWithRetry } from '@tanstack/query-persist-client-core'
 import { asyncThrottle } from './asyncThrottle'
 import { noop } from './utils'
 import type {
@@ -77,23 +78,8 @@ export const createAsyncStoragePersister = ({
 
     return {
       persistClient: asyncThrottle(
-        async (persistedClient) => {
-          let client: PersistedClient | undefined = persistedClient
-          let error = await trySave(client)
-          let errorCount = 0
-          while (error && client) {
-            errorCount++
-            client = await retry?.({
-              persistedClient: client,
-              error,
-              errorCount,
-            })
-
-            if (client) {
-              error = await trySave(client)
-            }
-          }
-        },
+        (persistedClient) =>
+          persistWithRetry({ persistedClient, trySave, retry }),
         { interval: throttleTime },
       ),
       restoreClient: async () => {

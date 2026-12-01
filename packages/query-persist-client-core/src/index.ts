@@ -15,8 +15,17 @@ export type {
   PersistedQueryClientSaveOptions,
   PersistQueryClientOptions,
 } from './persist'
-export { removeOldestQuery } from './retryStrategies'
-export type { PersistRetryer } from './retryStrategies'
+export {
+  createSizeAndUsageAwareRetryer,
+  persistWithRetry,
+  removeOldestQuery,
+} from './retryStrategies'
+export type {
+  CreateSizeAndUsageAwareRetryerOptions,
+  PersistRetryer,
+  PersistRetryerProps,
+  PersistWithRetryOptions,
+} from './retryStrategies'
 export {
   experimental_createQueryPersister,
   PERSISTER_KEY_PREFIX,
