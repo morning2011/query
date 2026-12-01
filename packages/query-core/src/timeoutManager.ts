@@ -17,6 +17,72 @@ export type TimeoutCallback = (_: void) => void
 export type ManagedTimerId = number | { [Symbol.toPrimitive]: () => number }
 
 /**
+ * The provider-native id carried by a {@link ManagedTimerHandle}.
+ */
+type ProviderTimerId = ManagedTimerId
+
+/**
+ * A timer id returned by {@link TimeoutManager}.
+ *
+ * Every timer scheduled through the manager is wrapped in a handle that remembers
+ * the {@link TimeoutProvider} which created it, alongside the provider-native
+ * timer id. When the handle is passed back to `clearTimeout`/`clearInterval`,
+ * cleanup is routed to that same provider — even if
+ * {@link TimeoutManager.setTimeoutProvider} was called in between.
+ *
+ * The handle is itself a valid {@link ManagedTimerId}: its
+ * `Symbol.toPrimitive` returns the numeric form of the provider-native id, so
+ * code that coerces the id with `Number(id)` (for example to call the platform's
+ * own `clearTimeout`) keeps working exactly as with a raw id.
+ *
+ * The handle is intentionally a small per-timer object with no registry: the
+ * manager never tracks active timers itself, so the default provider path only
+ * pays for one allocation per scheduled timer and no bookkeeping.
+ */
+class ManagedTimerHandle {
+  readonly #provider: TimeoutProvider<any>
+  readonly #timerId: ProviderTimerId
+
+  constructor(provider: TimeoutProvider<any>, timerId: ProviderTimerId) {
+    this.#provider = provider
+    this.#timerId = timerId
+  }
+
+  [Symbol.toPrimitive](): number {
+    return typeof this.#timerId === 'number'
+      ? this.#timerId
+      : this.#timerId[Symbol.toPrimitive]()
+  }
+
+  /**
+   * The provider that scheduled the timer and therefore owns its cancellation.
+   * @returns The provider bound to this timer handle.
+   */
+  get provider(): TimeoutProvider<any> {
+    return this.#provider
+  }
+
+  /**
+   * The raw timer id returned by the owning provider's `setTimeout`/`setInterval`.
+   * @returns The provider-native timer id.
+   */
+  get timerId(): ProviderTimerId {
+    return this.#timerId
+  }
+}
+
+/**
+ * Narrows a timer id to a manager-created, provider-bound handle.
+ * @param timerId - The id passed to a `TimeoutManager` clear method.
+ * @returns `true` when `timerId` is a handle created by this manager.
+ */
+function isManagedTimerHandle(
+  timerId: ManagedTimerId | undefined,
+): timerId is ManagedTimerHandle {
+  return timerId instanceof ManagedTimerHandle
+}
+
+/**
  * Backend for timer functions.
  *
  * Timers are performance-sensitive: short-lived timers (delays under a few seconds) tend to be
@@ -100,11 +166,21 @@ export class TimeoutManager implements Omit<TimeoutProvider, 'name'> {
    * delays longer than the global `setTimeout` maximum delay value of about
    * 24 days.
    *
-   * It is important to call `setTimeoutProvider` before creating a
-   * QueryClient or queries, so that the same provider is used consistently
-   * for all timers in the application, since different TimeoutProviders
-   * cannot cancel each others' timers.
-   * @param provider - The `TimeoutProvider` to use for all timers from now on.
+   * It is recommended to call `setTimeoutProvider` before creating a
+   * QueryClient or queries, so that all timers in the application use the same
+   * provider consistently. Switching providers at runtime is also safe for
+   * timers created through this manager: the id returned by `setTimeout`/
+   * `setInterval` is bound to the provider that created it, and
+   * `clearTimeout`/`clearInterval` always cancel the timer on that same
+   * provider. Timers already scheduled therefore keep running on their original
+   * provider and are cleaned up correctly when their query, observer, retry, or
+   * cache entry is torn down; a switch only affects timers scheduled afterwards.
+   *
+   * The affinity guarantee applies to the ids returned by the manager and
+   * passed back to its clear methods. If you unwrap an id with `Number(id)` and
+   * later clear the raw number through the manager after a switch, the raw id
+   * is dispatched to the current provider, as in the platform API.
+   * @param provider - The `TimeoutProvider` to use for all timers scheduled from now on.
    * @example
    * ```ts
    * import { timeoutManager, QueryClient } from '@tanstack/query-core'
@@ -120,17 +196,12 @@ export class TimeoutManager implements Omit<TimeoutProvider, 'name'> {
   ): void {
     if (process.env.NODE_ENV !== 'production') {
       if (this.#providerCalled && provider !== this.#provider) {
-        // After changing providers, `clearTimeout` will not work as expected for
-        // timeouts from the previous provider.
-        //
-        // Since they may allocate the same timeout ID, clearTimeout may cancel an
-        // arbitrary different timeout, or unexpected no-op.
-        //
-        // We could protect against this by mixing the timeout ID bits
-        // deterministically with some per-provider bits.
-        //
-        // We could internally queue `setTimeout` calls to `TimeoutManager` until
-        // some API call to set the initial provider.
+        // Manager-created timer ids are bound to their creating provider (see
+        // ManagedTimerHandle), so normal cleanup routes back to the right
+        // provider even after a switch. This notice still covers integrations
+        // that hold raw/coerced ids or otherwise mix providers: providers may
+        // allocate overlapping numeric ids, and a raw id cleared through the
+        // current provider can cancel an unrelated timer or be a no-op.
         console.error(
           `[timeoutManager]: Switching provider after calls to previous provider might result in unexpected behavior.`,
           { previous: this.#provider, provider },
@@ -146,14 +217,16 @@ export class TimeoutManager implements Omit<TimeoutProvider, 'name'> {
 
   /**
    * `setTimeout` schedules a callback to run after approximately `delay`
-   * milliseconds, like the global `setTimeout` function. The callback can be
-   * canceled with `clearTimeout`.
+   * milliseconds, like the global `setTimeout` function. The returned id is a
+   * provider-bound handle that can be canceled with {@link TimeoutManager#clearTimeout}.
    *
-   * It returns a timer ID, which may be a number or an object that can be
-   * coerced to a number via `Symbol.toPrimitive`.
+   * The handle is bound to the provider that created it, so clearing it always
+   * reaches that provider even after {@link TimeoutManager#setTimeoutProvider}
+   * was called with a different provider. It may be coerced to a number via
+   * `Number(id)` for interop with platform timer APIs.
    * @param callback - The function to call when the timeout elapses.
    * @param delay - The time to wait before calling `callback`, in milliseconds.
-   * @returns The timer ID, to pass to {@link TimeoutManager#clearTimeout}.
+   * @returns The timer handle, to pass to {@link TimeoutManager#clearTimeout}.
    * @example
    * ```ts
    * import { timeoutManager } from '@tanstack/query-core'
@@ -170,14 +243,19 @@ export class TimeoutManager implements Omit<TimeoutProvider, 'name'> {
     if (process.env.NODE_ENV !== 'production') {
       this.#providerCalled = true
     }
-    return this.#provider.setTimeout(callback, delay)
+    const timerId = this.#provider.setTimeout(callback, delay)
+    return new ManagedTimerHandle(this.#provider, timerId)
   }
 
   /**
-   * `clearTimeout` cancels a timeout callback scheduled with `setTimeout`,
-   * like the global `clearTimeout` function. It should be called with a
-   * timer ID returned by `setTimeout`.
-   * @param timeoutId - The timer ID returned by `setTimeout`, or `undefined`.
+   * `clearTimeout` cancels a timeout scheduled with {@link TimeoutManager#setTimeout},
+   * like the global `clearTimeout` function. It should be called with the handle
+   * returned by `setTimeout`; a manager-created handle is always canceled on the
+   * provider that created it, regardless of the currently configured provider.
+   *
+   * A raw timer id (a number or a primitive-coercible object not created by the
+   * manager) is forwarded to the current provider, matching the platform API.
+   * @param timeoutId - The timer handle returned by `setTimeout`, a raw timer id, or `undefined`.
    * @example
    * ```ts
    * import { timeoutManager } from '@tanstack/query-core'
@@ -191,6 +269,10 @@ export class TimeoutManager implements Omit<TimeoutProvider, 'name'> {
    * ```
    */
   clearTimeout(timeoutId: ManagedTimerId | undefined): void {
+    if (isManagedTimerHandle(timeoutId)) {
+      timeoutId.provider.clearTimeout(timeoutId.timerId)
+      return
+    }
     this.#provider.clearTimeout(timeoutId)
   }
 
@@ -198,11 +280,13 @@ export class TimeoutManager implements Omit<TimeoutProvider, 'name'> {
    * `setInterval` schedules a callback to be called approximately every
    * `delay` milliseconds, like the global `setInterval` function.
    *
-   * Like `setTimeout`, it returns a timer ID, which may be a number or an
-   * object that can be coerced to a number via `Symbol.toPrimitive`.
+   * Like {@link TimeoutManager#setTimeout}, it returns a provider-bound handle
+   * that can be coerced to a number and is cleaned up through the provider that
+   * created it by {@link TimeoutManager#clearInterval}, even after a provider
+   * switch.
    * @param callback - The function to call on every interval.
    * @param delay - The time between calls, in milliseconds.
-   * @returns The timer ID, to pass to {@link TimeoutManager#clearInterval}.
+   * @returns The timer handle, to pass to {@link TimeoutManager#clearInterval}.
    * @example
    * ```ts
    * import { timeoutManager } from '@tanstack/query-core'
@@ -217,14 +301,19 @@ export class TimeoutManager implements Omit<TimeoutProvider, 'name'> {
     if (process.env.NODE_ENV !== 'production') {
       this.#providerCalled = true
     }
-    return this.#provider.setInterval(callback, delay)
+    const timerId = this.#provider.setInterval(callback, delay)
+    return new ManagedTimerHandle(this.#provider, timerId)
   }
 
   /**
    * `clearInterval` can be used to cancel an interval, like the global
-   * `clearInterval` function. It should be called with an interval ID
-   * returned by `setInterval`.
-   * @param intervalId - The timer ID returned by `setInterval`, or `undefined`.
+   * `clearInterval` function. It should be called with the handle returned by
+   * `setInterval`; a manager-created handle is always canceled on the provider
+   * that created it, regardless of the currently configured provider.
+   *
+   * A raw interval id (a number or a primitive-coercible object not created by
+   * the manager) is forwarded to the current provider, matching the platform API.
+   * @param intervalId - The timer handle returned by `setInterval`, a raw timer id, or `undefined`.
    * @example
    * ```ts
    * import { timeoutManager } from '@tanstack/query-core'
@@ -238,6 +327,10 @@ export class TimeoutManager implements Omit<TimeoutProvider, 'name'> {
    * ```
    */
   clearInterval(intervalId: ManagedTimerId | undefined): void {
+    if (isManagedTimerHandle(intervalId)) {
+      intervalId.provider.clearInterval(intervalId.timerId)
+      return
+    }
     this.#provider.clearInterval(intervalId)
   }
 }
