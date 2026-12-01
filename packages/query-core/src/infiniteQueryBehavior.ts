@@ -4,13 +4,14 @@ import {
   ensureQueryFn,
   fetchSignal,
 } from './utils'
-import type { QueryBehavior } from './query'
+import type { Query, QueryBehavior } from './query'
 import type {
   InfiniteData,
   InfiniteQueryPageParamsOptions,
   OmitKeyof,
   QueryFunctionContext,
   QueryKey,
+  QueryOptions,
 } from './types'
 import type { FetchSignalContext } from './utils'
 
@@ -88,17 +89,32 @@ export function infiniteQueryBehavior<TQueryFnData, TError, TData, TPageParam>(
           }
         }
 
-        // fetch next / previous page?
+        // fetch next / previous page(s)?
         if (direction && oldPages.length) {
           const previous = direction === 'backward'
           const pageParamFn = previous ? getPreviousPageParam : getNextPageParam
-          const oldData = {
+          // `fetchNextPage` / `fetchPreviousPage` fetch a single page; a fetch can
+          // also ask for several pages at once, e.g. when `queryClient.infiniteQuery`
+          // tops up a fresh cache that holds fewer pages than its `pages` option.
+          const remainingPages =
+            context.fetchOptions?.meta?.fetchMore?.pages ?? 1
+
+          result = {
             pages: oldPages,
             pageParams: oldPageParams,
           }
-          const param = pageParamFn(options, oldData)
 
-          result = await fetchPage(oldData, param, previous)
+          for (
+            let fetchedPages = 0;
+            fetchedPages < remainingPages;
+            fetchedPages++
+          ) {
+            const param = pageParamFn(options, result)
+            if (param == null) {
+              break
+            }
+            result = await fetchPage(result, param, previous)
+          }
         } else {
           const remainingPages = pages ?? oldPages.length
 
@@ -190,6 +206,74 @@ export function hasNextPage(
 ): boolean {
   if (!data) return false
   return getNextPageParam(options, data) != null
+}
+
+/**
+ * Tops up the fresh cache of an infinite query to the page count the `pages` option asks for,
+ * fetching only the missing pages and never refetching the cached ones. Used by
+ * `queryClient.infiniteQuery` when the cache is fresh but holds fewer pages than requested.
+ * @param query - The infinite query whose cache to top up.
+ * @param options - The options of the fetch, carrying the `pages` count and `getNextPageParam`.
+ * @returns A promise that resolves to the query's data once it holds the requested pages, or as
+ * many pages as `getNextPageParam` and `maxPages` allow.
+ */
+export async function fetchMissingPages(
+  query: Query<any, any, any, any>,
+  options: QueryOptions<any, any, any, any> &
+    Partial<Pick<InfiniteQueryPageParamsOptions, 'getNextPageParam'>> & {
+      pages?: number
+    },
+): Promise<InfiniteData<unknown, unknown> | undefined> {
+  let data = query.state.data as InfiniteData<unknown, unknown> | undefined
+  let missingPages = getMissingPagesCount(options, data)
+
+  while (missingPages > 0) {
+    // `missingPages > 0` implies `data.pages` is an array (see getMissingPagesCount)
+    const fetchedPageCount = data!.pages.length
+    data = (await query.fetch(options, {
+      meta: { fetchMore: { direction: 'forward', pages: missingPages } },
+    })) as InfiniteData<unknown, unknown>
+    // A concurrent fetch (e.g. `fetchNextPage`) can settle this fetch without
+    // reaching the target page count; only keep fetching while the page count
+    // grows so a cancelled or replaced fetch cannot loop forever.
+    if (data.pages.length <= fetchedPageCount) {
+      break
+    }
+    missingPages = getMissingPagesCount(options, data)
+  }
+
+  return data
+}
+
+/**
+ * Computes how many pages an infinite query is missing to reach the `pages` option, capped by
+ * `maxPages`. Returns `0` when there is nothing to top up: no `pages` count was asked for, the
+ * cached pages are not countable, there is no `getNextPageParam` to paginate with, or there is
+ * no next page.
+ * @param options - The options of the fetch, carrying the `pages` count and `getNextPageParam`.
+ * @param data - The current pages and page params of the query.
+ * @returns The number of pages still missing, or `0` if the cache cannot or need not be topped up.
+ */
+function getMissingPagesCount(
+  options: Partial<Pick<InfiniteQueryPageParamsOptions, 'getNextPageParam'>> & {
+    maxPages?: number
+    pages?: number
+  },
+  data: InfiniteData<unknown, unknown> | undefined,
+): number {
+  const pages = data?.pages
+  if (
+    !Array.isArray(pages) ||
+    typeof options.pages !== 'number' ||
+    typeof options.getNextPageParam !== 'function'
+  ) {
+    return 0
+  }
+  const targetPages = Math.min(options.pages, options.maxPages ?? options.pages)
+  return pages.length < targetPages &&
+    hasNextPage(options as InfiniteQueryPageParamsOptions, data)
+    ? targetPages - pages.length
+    : 0
 }
 
 /**

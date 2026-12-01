@@ -58,7 +58,7 @@ const prefetchTodos = async () => {
 
 [//]: # 'ExamplePrefetchQuery'
 
-Pass `getNextPageParam` when you prefetch an infinite query. On an empty cache, the client fetches the first page by default. Use `pages` to request more pages. If the cache already contains stale pages and you omit `pages`, the client refetches up to the number of cached pages.
+Pass `getNextPageParam` when you prefetch an infinite query. On an empty cache, the client fetches the first page by default. Use `pages` to request more pages. If the cache already contains stale pages and you omit `pages`, the client refetches up to the number of cached pages. Fresh cached pages are not refetched: if fewer fresh pages than `pages` are cached, only the missing pages are fetched and appended to them.
 
 [//]: # 'ExamplePrefetchInfiniteQuery'
 

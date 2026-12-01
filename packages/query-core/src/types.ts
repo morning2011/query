@@ -814,6 +814,10 @@ type InfiniteQueryFetchPageOptions<TQueryFnData, TPageParam> = Pick<
   /**
    * The number of pages to fetch. Defaults to the number of cached pages,
    * or one page if the cache has no pages.
+   *
+   * When the cache holds fewer fresh pages than asked for, only the missing
+   * pages are fetched and appended to the cached ones; a stale cache is
+   * refetched from the start instead.
    */
   pages?: number
 }

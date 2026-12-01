@@ -1,4 +1,5 @@
 import { focusManager } from './focusManager'
+import { fetchMissingPages } from './infiniteQueryBehavior'
 import { MutationCache } from './mutationCache'
 import { notifyManager } from './notifyManager'
 import { onlineManager } from './onlineManager'
@@ -626,9 +627,19 @@ export class QueryClient {
       resolveQueryValue(defaultedOptions.staleTime, query),
     )
 
-    const queryData = isStale
+    let queryData = isStale
       ? await query.fetch(defaultedOptions)
       : (query.state.data as TQueryData)
+
+    if (!isStale && defaultedOptions._type === 'infinite') {
+      // The fresh cache of an infinite query can hold fewer pages than the
+      // `pages` option asks for; top up the missing pages without refetching
+      // the cached ones.
+      queryData = (await fetchMissingPages(
+        query,
+        defaultedOptions,
+      )) as TQueryData
+    }
 
     const select = defaultedOptions.select
 
@@ -706,6 +717,9 @@ export class QueryClient {
    * Requires `initialPageParam` and `getNextPageParam`. Use `pages` to specify how many
    * pages to fetch. If you omit `pages`, the client fetches up to the number of cached
    * pages, or one page if the cache has no pages.
+   *
+   * When the cache holds fresh pages, they are not refetched: if fewer fresh pages than
+   * `pages` are cached, only the missing pages are fetched and appended to them.
    *
    * This method replaces the deprecated `fetchInfiniteQuery`, and — combined with
    * `{ staleTime: 'static' }` — the deprecated `ensureInfiniteQueryData`.

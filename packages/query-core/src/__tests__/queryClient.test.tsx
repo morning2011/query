@@ -2,6 +2,7 @@ import { createKey, sleep } from '@tanstack/query-test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   CancelledError,
+  InfiniteQueryObserver,
   MutationObserver,
   QueryClient,
   QueryObserver,
@@ -1705,6 +1706,303 @@ describe('queryClient', () => {
         select: (data) => data.pages.map((page) => page * 2),
       })
       expect(result).toStrictEqual([20])
+    })
+
+    it('should fetch only the missing pages when the fresh cache holds fewer pages than requested', async () => {
+      const key = createKey()
+      const queryFn = vi.fn<(context: { pageParam: number }) => Promise<number>>(
+        ({ pageParam }: { pageParam: number }) => Promise.resolve(pageParam),
+      )
+
+      queryClient.setQueryData(key, {
+        pages: [0, 1],
+        pageParams: [0, 1],
+      })
+
+      const result = await queryClient.infiniteQuery({
+        queryKey: key,
+        queryFn,
+        getNextPageParam: (lastPage: number) => lastPage + 1,
+        initialPageParam: 0,
+        pages: 4,
+        staleTime: 'static',
+      })
+
+      const expected = {
+        pages: [0, 1, 2, 3],
+        pageParams: [0, 1, 2, 3],
+      }
+      expect(result).toStrictEqual(expected)
+      expect(queryClient.getQueryData(key)).toStrictEqual(expected)
+      // Only the missing pages were fetched, the cached pages were not refetched
+      expect(queryFn).toHaveBeenCalledTimes(2)
+      expect(queryFn.mock.calls.map(([context]) => context.pageParam)).toStrictEqual([2, 3])
+    })
+
+    it('should not fetch when the fresh cache already holds the requested pages', async () => {
+      const key = createKey()
+      const queryFn = vi.fn<(context: { pageParam: number }) => Promise<number>>(
+        ({ pageParam }: { pageParam: number }) => Promise.resolve(pageParam),
+      )
+
+      queryClient.setQueryData(key, {
+        pages: [0, 1],
+        pageParams: [0, 1],
+      })
+
+      const result = await queryClient.infiniteQuery({
+        queryKey: key,
+        queryFn,
+        getNextPageParam: (lastPage: number) => lastPage + 1,
+        initialPageParam: 0,
+        pages: 2,
+        staleTime: 'static',
+      })
+
+      expect(result).toStrictEqual({
+        pages: [0, 1],
+        pageParams: [0, 1],
+      })
+      expect(queryFn).toHaveBeenCalledTimes(0)
+    })
+
+    it('should not fetch when there is no next page to top up', async () => {
+      const key = createKey()
+      const queryFn = vi.fn<(context: { pageParam: number }) => Promise<number>>(
+        ({ pageParam }: { pageParam: number }) => Promise.resolve(pageParam),
+      )
+
+      queryClient.setQueryData(key, {
+        pages: [0, 1],
+        pageParams: [0, 1],
+      })
+
+      const result = await queryClient.infiniteQuery({
+        queryKey: key,
+        queryFn,
+        getNextPageParam: () => undefined,
+        initialPageParam: 0,
+        pages: 4,
+        staleTime: 'static',
+      })
+
+      expect(result).toStrictEqual({
+        pages: [0, 1],
+        pageParams: [0, 1],
+      })
+      expect(queryFn).toHaveBeenCalledTimes(0)
+    })
+
+    it('should stop at the last available page when fewer pages than requested exist', async () => {
+      const key = createKey()
+      const queryFn = vi.fn<(context: { pageParam: number }) => Promise<number>>(
+        ({ pageParam }: { pageParam: number }) => Promise.resolve(pageParam),
+      )
+
+      queryClient.setQueryData(key, {
+        pages: [0],
+        pageParams: [0],
+      })
+
+      const result = await queryClient.infiniteQuery({
+        queryKey: key,
+        queryFn,
+        getNextPageParam: (lastPage: number) =>
+          lastPage < 2 ? lastPage + 1 : undefined,
+        initialPageParam: 0,
+        pages: 5,
+        staleTime: 'static',
+      })
+
+      expect(result).toStrictEqual({
+        pages: [0, 1, 2],
+        pageParams: [0, 1, 2],
+      })
+      expect(queryFn).toHaveBeenCalledTimes(2)
+      expect(queryFn.mock.calls.map(([context]) => context.pageParam)).toStrictEqual([1, 2])
+    })
+
+    it('should respect maxPages when topping up a fresh cache', async () => {
+      const key = createKey()
+      const queryFn = vi.fn<(context: { pageParam: number }) => Promise<number>>(
+        ({ pageParam }: { pageParam: number }) => Promise.resolve(pageParam),
+      )
+
+      queryClient.setQueryData(key, {
+        pages: [0, 1],
+        pageParams: [0, 1],
+      })
+
+      const result = await queryClient.infiniteQuery({
+        queryKey: key,
+        queryFn,
+        getNextPageParam: (lastPage: number) => lastPage + 1,
+        initialPageParam: 0,
+        maxPages: 3,
+        pages: 5,
+        staleTime: 'static',
+      })
+
+      expect(result).toStrictEqual({
+        pages: [0, 1, 2],
+        pageParams: [0, 1, 2],
+      })
+      expect(queryFn).toHaveBeenCalledTimes(1)
+      expect(queryFn.mock.calls[0]?.[0]).toMatchObject({ pageParam: 2 })
+    })
+
+    it('should apply select to topped-up infinite query data', async () => {
+      const key = createKey()
+
+      queryClient.setQueryData(key, {
+        pages: [0, 1],
+        pageParams: [0, 1],
+      })
+
+      const result = await queryClient.infiniteQuery({
+        queryKey: key,
+        queryFn: ({ pageParam }) => Promise.resolve(Number(pageParam)),
+        getNextPageParam: (lastPage: number) => lastPage + 1,
+        initialPageParam: 0,
+        pages: 4,
+        staleTime: 'static',
+        select: (data) => data.pages.length,
+      })
+
+      expect(result).toBe(4)
+    })
+
+    it('should use the persister when topping up a fresh cache', async () => {
+      const key = createKey()
+
+      // oxlint-disable-next-line vitest/require-mock-type-parameters -- the persister receives an argument-less fetch function at runtime, which 'QueryPersister' cannot express
+      const persisterSpy = vi.fn().mockImplementation(async (fn) => {
+        return await fn()
+      })
+
+      queryClient.setQueryData(key, {
+        pages: [0],
+        pageParams: [0],
+      })
+
+      const result = await queryClient.infiniteQuery({
+        queryKey: key,
+        queryFn: ({ pageParam }) => Promise.resolve(Number(pageParam)),
+        getNextPageParam: (lastPage: number) => lastPage + 1,
+        initialPageParam: 0,
+        pages: 2,
+        staleTime: 'static',
+        persister: persisterSpy,
+      })
+
+      expect(result).toStrictEqual({
+        pages: [0, 1],
+        pageParams: [0, 1],
+      })
+      expect(persisterSpy).toHaveBeenCalledTimes(1)
+    })
+
+    it('should reuse an in-flight page fetch when topping up', async () => {
+      const key = createKey()
+      const queryFn = vi.fn<(context: { pageParam: number }) => Promise<number>>(
+        ({ pageParam }: { pageParam: number }) =>
+          sleep(10).then(() => pageParam),
+      )
+
+      queryClient.setQueryData(key, {
+        pages: [0, 1],
+        pageParams: [0, 1],
+      })
+
+      const observer = new InfiniteQueryObserver(queryClient, {
+        queryKey: key,
+        queryFn,
+        getNextPageParam: (lastPage: number) => lastPage + 1,
+        initialPageParam: 0,
+        staleTime: 'static',
+      })
+      const unsubscribe = observer.subscribe(() => {})
+
+      // fetchNextPage starts fetching the third page
+      const fetchNextPromise = observer.fetchNextPage()
+
+      // The top-up reuses the in-flight fetch instead of starting its own
+      const promise = queryClient.infiniteQuery({
+        queryKey: key,
+        queryFn,
+        getNextPageParam: (lastPage: number) => lastPage + 1,
+        initialPageParam: 0,
+        pages: 3,
+        staleTime: 'static',
+      })
+
+      await vi.advanceTimersByTimeAsync(10)
+      const result = await promise
+      await fetchNextPromise
+
+      expect(result).toStrictEqual({
+        pages: [0, 1, 2],
+        pageParams: [0, 1, 2],
+      })
+      expect(queryFn).toHaveBeenCalledTimes(1)
+      expect(queryFn.mock.calls[0]?.[0]).toMatchObject({ pageParam: 2 })
+
+      unsubscribe()
+    })
+
+    it('should keep topping up when a concurrent fetchNextPage replaces the top-up fetch', async () => {
+      const key = createKey()
+      const queryFn = vi.fn<(context: { pageParam: number }) => Promise<number>>(
+        ({ pageParam }: { pageParam: number }) =>
+          sleep(10).then(() => pageParam),
+      )
+
+      queryClient.setQueryData(key, {
+        pages: [0, 1],
+        pageParams: [0, 1],
+      })
+
+      const observer = new InfiniteQueryObserver(queryClient, {
+        queryKey: key,
+        queryFn,
+        getNextPageParam: (lastPage: number) => lastPage + 1,
+        initialPageParam: 0,
+        staleTime: 'static',
+      })
+      const unsubscribe = observer.subscribe(() => {})
+
+      // The top-up starts fetching the missing pages
+      const promise = queryClient.infiniteQuery({
+        queryKey: key,
+        queryFn,
+        getNextPageParam: (lastPage: number) => lastPage + 1,
+        initialPageParam: 0,
+        pages: 4,
+        staleTime: 'static',
+      })
+
+      // A concurrent fetchNextPage cancels and replaces the top-up fetch
+      const fetchNextPromise = observer.fetchNextPage()
+
+      await vi.advanceTimersByTimeAsync(50)
+      const result = await promise
+      await fetchNextPromise
+
+      const expected = {
+        pages: [0, 1, 2, 3],
+        pageParams: [0, 1, 2, 3],
+      }
+      expect(result).toStrictEqual(expected)
+      expect(queryClient.getQueryData(key)).toStrictEqual(expected)
+      // The cached pages were never refetched
+      expect(
+        queryFn.mock.calls.map(([context]) => context.pageParam),
+      ).not.toContain(0)
+      expect(
+        queryFn.mock.calls.map(([context]) => context.pageParam),
+      ).not.toContain(1)
+
+      unsubscribe()
     })
   })
 

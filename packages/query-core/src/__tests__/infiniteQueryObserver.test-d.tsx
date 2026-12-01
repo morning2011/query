@@ -1191,7 +1191,10 @@ describe('infiniteQueryObserver', () => {
       })
 
       expectTypeOf(observer.getCurrentQuery().state.fetchMeta).toEqualTypeOf<{
-        fetchMore?: { direction: 'forward' | 'backward' }
+        fetchMore?: {
+          direction: 'forward' | 'backward'
+          pages?: number
+        }
       } | null>()
     })
   })

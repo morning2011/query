@@ -182,9 +182,16 @@ export type FetchDirection = 'forward' | 'backward'
  */
 export interface FetchMeta {
   /**
-   * Set when an infinite query fetches another page, with the direction to fetch in.
+   * Set when an infinite query fetches more pages, with the direction to fetch in.
    */
-  fetchMore?: { direction: FetchDirection }
+  fetchMore?: {
+    direction: FetchDirection
+    /**
+     * The number of pages to fetch in the given direction. Defaults to `1`, which is what
+     * `fetchNextPage` / `fetchPreviousPage` fetch.
+     */
+    pages?: number
+  }
 }
 
 /**
