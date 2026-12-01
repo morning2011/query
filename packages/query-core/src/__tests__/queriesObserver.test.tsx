@@ -1011,6 +1011,53 @@ describe('queriesObserver', () => {
     expect(combined1).toBe(combined2)
   })
 
+  it('should not re-run combine on a re-render after a refetch resolves to equal data', async () => {
+    const combine = vi.fn<
+      (results: Array<QueryObserverResult>) => { data: unknown }
+    >((results) => ({ data: results[0]?.data }))
+
+    const key = createKey()
+    const queries = [
+      { queryKey: key, queryFn: () => sleep(10).then(() => 'same-value') },
+    ]
+
+    const observer = new QueriesObserver<{ data: unknown }>(queryClient, queries, {
+      combine,
+    })
+
+    // Mirrors a render: optimistic read followed by combining the tracked result.
+    const render = () => {
+      const [, getCombinedResult, trackResult] = observer.getOptimisticResult(
+        queries,
+        combine,
+      )
+      return getCombinedResult(trackResult())
+    }
+
+    // First render plus the effect that subscribes and syncs the queries.
+    const first = render()
+    observer.setQueries(queries, { combine })
+    const unsubscribe = observer.subscribe(() => undefined)
+
+    await vi.advanceTimersByTimeAsync(10)
+    expect(first.data).toBeUndefined()
+    expect(combine).toHaveBeenCalledTimes(2)
+
+    // A refetch resolves to the same data, so observers are not notified and the
+    // combined result stays untouched.
+    void queryClient.refetchQueries({ queryKey: key })
+    await vi.advanceTimersByTimeAsync(10)
+    expect(combine).toHaveBeenCalledTimes(2)
+
+    // An unrelated re-render rebuilds the optimistic results (bumping
+    // `dataUpdatedAt`) but must not recombine the unchanged observable values.
+    const next = render()
+    expect(next.data).toBe('same-value')
+    expect(combine).toHaveBeenCalledTimes(2)
+
+    unsubscribe()
+  })
+
   it.each([
     ['zero', 0],
     ['negative zero', -0],

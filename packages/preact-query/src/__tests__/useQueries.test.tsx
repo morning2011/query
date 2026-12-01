@@ -835,8 +835,9 @@ describe('useQueries', () => {
 
     fireEvent.click(rendered.getByRole('button', { name: /rerender/i }))
 
-    // one extra call due to recomputing the combined result on rerender
-    expect(spy).toHaveBeenCalledTimes(4)
+    // no extra call: the optimistic results on rerender differ only by
+    // `dataUpdatedAt`, so the unchanged combined value is reused
+    expect(spy).toHaveBeenCalledTimes(3)
 
     value = 1
 
@@ -847,8 +848,9 @@ describe('useQueries', () => {
       rendered.getByText('data: true first result:1,second result:1'),
     ).toBeInTheDocument()
 
-    // refetch with new values triggers: both pending -> one pending -> both resolved
-    expect(spy).toHaveBeenCalledTimes(7)
+    // refetch with new values triggers: both pending -> one pending -> both
+    // resolved (three more calls; the unrelated rerender above added none)
+    expect(spy).toHaveBeenCalledTimes(6)
   })
 
   it('should re-run combine if the functional reference changes', async () => {

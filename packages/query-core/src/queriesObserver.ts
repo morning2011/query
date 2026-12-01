@@ -24,6 +24,35 @@ function difference<T>(array1: Array<T>, array2: Array<T>): Array<T> {
   return array1.filter((x) => !excludeSet.has(x))
 }
 
+/**
+ * Compares two `QueryObserverResult`s for the purpose of recombining, treating
+ * them as equal when every field except `dataUpdatedAt` is identical.
+ *
+ * A refetch that resolves to structurally equal data does not notify the
+ * underlying observers, so they keep their previous result object, while a
+ * later optimistic read rebuilds a shallow-equal result whose `dataUpdatedAt`
+ * reflects the new fetch. Counting that timestamp-only drift as a change would
+ * needlessly re-run `combine` (and emit a notification) on the next render,
+ * even though none of the observable data or status fields changed.
+ * @param a - The latest per-query result.
+ * @param b - The per-query result the combined value was last computed from.
+ * @returns `true` if both results differ only by `dataUpdatedAt` (or not at all).
+ */
+function isResultEqualForCombine(
+  a: QueryObserverResult | undefined,
+  b: QueryObserverResult | undefined,
+): boolean {
+  if (!a || !b) return a === b
+  const keys = Object.keys(a)
+  if (keys.length !== Object.keys(b).length) return false
+  return keys.every(
+    (key) =>
+      key === 'dataUpdatedAt' ||
+      (a as Record<string, unknown>)[key] ===
+        (b as Record<string, unknown>)[key],
+  )
+}
+
 type QueriesObserverListener = (result: Array<QueryObserverResult>) => void
 
 type CombineFn<TCombinedResult> = (
@@ -325,8 +354,23 @@ export class QueriesObserver<
         (lastHashes.length !== queryHashes.length ||
           queryHashes.some((hash, i) => hash !== lastHashes[i]))
 
+      // `#result` is rebuilt into a fresh array on every update and optimistic
+      // read, and each underlying observer hands out a new result object even
+      // when nothing relevant changed. Comparing by array or object reference
+      // would therefore re-run `combine` on every render. Compare the per-query
+      // results element-wise, ignoring only the `dataUpdatedAt` timestamp that
+      // an equal-data refetch bumps without notifying, so unchanged results
+      // keep reusing the memoized combined value while real changes recompute.
+      const resultChanged =
+        this.#lastResult === undefined ||
+        this.#lastResult.length !== this.#result.length ||
+        this.#result.some(
+          (result, index) =>
+            !isResultEqualForCombine(result, this.#lastResult![index]),
+        )
+
       if (
-        this.#result !== this.#lastResult ||
+        resultChanged ||
         queryHashesChanged ||
         combine !== this.#lastCombine
       ) {
