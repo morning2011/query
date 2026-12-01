@@ -1,4 +1,5 @@
 import { addConsumeAwareSignal, fetchSignal } from './utils'
+import type { Query } from './query'
 import type {
   OmitKeyof,
   QueryFunction,
@@ -57,6 +58,10 @@ type StreamedQueryParams<TQueryFnData, TData, TQueryKey extends QueryKey> =
  * The query will stay in fetchStatus 'fetching' until the stream ends.
  * Explicit cancellation stops further cache updates, even if `streamFn` does not read `signal`.
  * If `streamFn` does not read `signal`, the stream continues after the last observer unsubscribes.
+ *
+ * Every cache update is written to the `Query` that owns this fetch, even when a custom
+ * `queryKeyHashFn` is configured, so streamed chunks always reach the subscribed observers and no
+ * extra cache entry is created.
  * @param options - The `streamFn` that returns an AsyncIterable to stream data from, and the optional
  * `refetchMode`, `reducer`, and `initialValue` options.
  * @returns A query function to pass as `queryFn`.
@@ -91,18 +96,21 @@ export function streamedQuery<
       return initialValue
     }
 
-    const query = context.client
-      .getQueryCache()
-      .find({ queryKey: context.queryKey, exact: true })
+    const queryCache = context.client.getQueryCache()
+    // Resolve the query that owns this fetch once, via its key. Keeping a reference to the exact
+    // query instance means every update lands on it regardless of how its key is hashed, so a
+    // custom `queryKeyHashFn` can no longer send chunks to a different cache entry.
+    const query = queryCache.find({
+      queryKey: context.queryKey,
+      exact: true,
+    }) as Query<unknown, unknown, TData, TQueryKey> | undefined
     const isRefetch = !!query && query.isFetched()
-    if (isRefetch && refetchMode === 'reset') {
+    if (query && isRefetch && refetchMode === 'reset') {
       query.setState({
         ...query.resetState,
         fetchStatus: 'fetching',
       })
     }
-
-    let result = initialValue
 
     let cancelled = false as boolean
     const streamFnContext = addConsumeAwareSignal<
@@ -121,9 +129,27 @@ export function streamedQuery<
     )
 
     const isStreamInactive = () => cancelled || signal?.aborted === true
+    // Only write while this fetch is still the one stored under the query's hash. After a
+    // cancellation/refetch handoff, another fetch may own the entry, in which case stale chunks
+    // from this stream must not overwrite it. When the entry is gone, no replacement copy without
+    // observers is created.
+    const isCurrentQuery = (): boolean =>
+      !!query &&
+      queryCache.get<unknown, unknown, TData, TQueryKey>(query.queryHash) ===
+        query
+    const writeToQuery = (updater: (prev: TData | undefined) => TData) => {
+      if (!query || isStreamInactive() || !isCurrentQuery()) {
+        return
+      }
+
+      query.setData(updater(query.state.data), { manual: true })
+    }
+
     const stream = await streamFn(streamFnContext)
 
     const isReplaceRefetch = isRefetch && refetchMode === 'replace'
+
+    let result = initialValue
 
     for await (const chunk of stream) {
       if (isStreamInactive()) {
@@ -133,7 +159,13 @@ export function streamedQuery<
       if (isReplaceRefetch) {
         // don't append to the cache directly when replace-refetching
         result = reducer(result, chunk)
+      } else if (query) {
+        writeToQuery((prev) =>
+          reducer(prev === undefined ? initialValue : prev, chunk),
+        )
       } else {
+        // The owning query is only absent when the query function runs outside of the fetch
+        // machinery (e.g. a hand-built context in tests); fall back to the client-level update.
         context.client.setQueryData<TData>(context.queryKey, (prev) =>
           reducer(prev === undefined ? initialValue : prev, chunk),
         )
@@ -141,8 +173,14 @@ export function streamedQuery<
     }
 
     // finalize result: replace-refetching needs to write to the cache
-    if (isReplaceRefetch && !isStreamInactive()) {
-      context.client.setQueryData<TData>(context.queryKey, result)
+    if (isReplaceRefetch) {
+      writeToQuery(() => result)
+    }
+
+    if (query) {
+      return isCurrentQuery() && query.state.data !== undefined
+        ? query.state.data
+        : initialValue
     }
 
     const data = context.client.getQueryData<TData>(context.queryKey)

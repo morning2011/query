@@ -833,4 +833,147 @@ describe('streamedQuery', () => {
 
     unsubscribe()
   })
+
+  describe('with a custom queryKeyHashFn', () => {
+    const queryKeyHashFn = (queryKey: ReadonlyArray<unknown>) =>
+      `custom:${JSON.stringify(queryKey)}`
+    // The hash function is configured on the observer (not the client default), so
+    // `queryClient.getQueryData` cannot resolve the query's hash. Read data through the cache.
+    const getCachedData = <T,>(key: ReadonlyArray<unknown>) =>
+      queryClient.getQueryCache().get<T>(queryKeyHashFn(key))?.state.data
+
+    it('should stream incremental chunks into the subscribed query', async () => {
+      const key = createKey()
+      const observer = new QueryObserver(queryClient, {
+        queryKey: key,
+        queryKeyHashFn,
+        queryFn: streamedQuery({
+          streamFn: () => createAsyncNumberGenerator(3),
+        }),
+      })
+
+      const unsubscribe = observer.subscribe(vi.fn())
+      expect(observer.getCurrentResult()).toMatchObject({
+        status: 'pending',
+        fetchStatus: 'fetching',
+        data: undefined,
+      })
+      await vi.advanceTimersByTimeAsync(50)
+      expect(observer.getCurrentResult()).toMatchObject({
+        status: 'success',
+        fetchStatus: 'fetching',
+        data: [0],
+      })
+      await vi.advanceTimersByTimeAsync(100)
+      expect(observer.getCurrentResult()).toMatchObject({
+        status: 'success',
+        fetchStatus: 'idle',
+        data: [0, 1, 2],
+      })
+      // every chunk belongs to the query that owns the fetch: no extra cache entry
+      expect(queryClient.getQueryCache().getAll()).toHaveLength(1)
+      expect(getCachedData<Array<number>>(key)).toStrictEqual([0, 1, 2])
+
+      unsubscribe()
+    })
+
+    it.each(['reset', 'append', 'replace'] as const)(
+      'should keep %s refetch updates on the query that owns the fetch',
+      async (refetchMode) => {
+        const key = createKey()
+        let offset = 0
+        const observer = new QueryObserver(queryClient, {
+          queryKey: key,
+          queryKeyHashFn,
+          queryFn: streamedQuery({
+            streamFn: () => createAsyncNumberGenerator(2, offset),
+            refetchMode,
+          }),
+        })
+
+        const unsubscribe = observer.subscribe(vi.fn())
+        await vi.advanceTimersByTimeAsync(100)
+        expect(observer.getCurrentResult()).toMatchObject({
+          status: 'success',
+          fetchStatus: 'idle',
+          data: [0, 1],
+        })
+
+        offset = 100
+        void observer.refetch()
+        await vi.advanceTimersByTimeAsync(100)
+
+        const expectedData =
+          refetchMode === 'append'
+            ? [0, 1, 100, 101]
+            : ([100, 101] as Array<number>)
+        expect(observer.getCurrentResult()).toMatchObject({
+          status: 'success',
+          fetchStatus: 'idle',
+          data: expectedData,
+        })
+        expect(getCachedData<Array<number>>(key)).toStrictEqual(expectedData)
+        expect(queryClient.getQueryCache().getAll()).toHaveLength(1)
+
+        unsubscribe()
+      },
+    )
+
+    it('should not create an orphan cache copy when cancelled mid-stream', async () => {
+      const key = createKey()
+      const observer = new QueryObserver(queryClient, {
+        queryKey: key,
+        queryKeyHashFn,
+        gcTime: 0,
+        queryFn: streamedQuery({
+          streamFn: (context) => {
+            // just consume the signal
+            void context.signal
+            return createAsyncNumberGenerator(3)
+          },
+        }),
+      })
+
+      const unsubscribe = observer.subscribe(vi.fn())
+      await vi.advanceTimersByTimeAsync(60)
+      expect(observer.getCurrentResult()).toMatchObject({
+        status: 'success',
+        fetchStatus: 'fetching',
+        data: [0],
+      })
+      expect(queryClient.getQueryCache().getAll()).toHaveLength(1)
+
+      // unsubscribing cancels the fetch; once gcTime elapses the cancelled,
+      // observer-less entry must be removed instead of lingering next to an orphan
+      unsubscribe()
+      await vi.advanceTimersByTimeAsync(10)
+      expect(queryClient.getQueryCache().getAll()).toHaveLength(0)
+    })
+
+    it('should keep the replacement data when a cancelled stream ignores the signal', async () => {
+      const key = createKey()
+      const queryFn = streamedQuery({
+        streamFn: () => createAsyncNumberGenerator(3),
+      })
+      const observer = new QueryObserver(queryClient, {
+        queryKey: key,
+        queryKeyHashFn,
+        queryFn: (context) => queryFn(context),
+      })
+
+      const unsubscribe = observer.subscribe(vi.fn())
+      await vi.advanceTimersByTimeAsync(50)
+      observer.setOptions({
+        queryKey: key,
+        queryKeyHashFn,
+        queryFn: () => [100],
+      })
+      await observer.refetch()
+      await vi.advanceTimersByTimeAsync(150)
+
+      expect(getCachedData<Array<number>>(key)).toStrictEqual([100])
+      expect(queryClient.getQueryCache().getAll()).toHaveLength(1)
+      unsubscribe()
+    })
+  })
 })
